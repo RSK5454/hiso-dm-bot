@@ -186,12 +186,12 @@ function nowBlock(chat) {
   const mine = S.book.filter(b => b.chat === chat.id);
   return `NOW\nCurrent time in Cebu: ${clock()}, ${nice(today)} ${year}. Response time line to use: "${respLine()}".\nNext 60 days: ${days.join("; ")}.\nThis guest's bookings: ${mine.length ? mine.map(b => `${b.id} ${b.date} ${K.LABEL[b.key]} ${b.pax} pax, ${b.status}`).join("; ") : "none"}.`;
 }
-async function callClaude(chat) {
+async function callClaude(chat, now) {
   const res = await fetch(API_URL, {
     method: "POST",
     headers: { "content-type": "application/json", "x-api-key": API_KEY, "anthropic-version": "2023-06-01" },
     body: JSON.stringify({ model: MODEL, max_tokens: 1500, tools: TOOL_DEFS, messages: chat.api,
-      system: [{ type: "text", text: SYSTEM_BASE, cache_control: { type: "ephemeral" } }, { type: "text", text: nowBlock(chat) }] }),
+      system: [{ type: "text", text: SYSTEM_BASE, cache_control: { type: "ephemeral" } }, { type: "text", text: now }] }),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) { const e = new Error((data.error && data.error.message) || "HTTP " + res.status); e.status = res.status; throw e; }
@@ -203,12 +203,16 @@ async function botTurn(chat, userText) {
   if (dayCount >= DAILY_LIMIT) { push(chat, { k: "note", t: "The demo has reached today's message limit. Try again tomorrow." }); return; }
   if (chat.turns >= MAX_TURNS_PER_CHAT) { push(chat, { k: "note", t: "This chat is full. Start a new guest chat to keep testing." }); return; }
   dayCount++; chat.turns++;
+  // earlier turns: keep only text/tool blocks (reasoning blocks are tied to the exact prompt they came from)
+  for (const m of chat.api) if (m.role === "assistant" && Array.isArray(m.content)) m.content = m.content.filter(c => c.type !== "thinking" && c.type !== "redacted_thinking");
+  chat.api = chat.api.filter(m => !(m.role === "assistant" && Array.isArray(m.content) && m.content.length === 0));
+  const now = nowBlock(chat); // same prompt for every step of this turn
   const mark = chat.api.length;
   chat.api.push({ role: "user", content: userText });
   try {
     let out;
     for (let i = 0; i < 6; i++) {
-      out = await callClaude(chat);
+      out = await callClaude(chat, now);
       chat.api.push({ role: "assistant", content: out.content });
       if (out.stop_reason !== "tool_use") break;
       const results = [];
