@@ -10,6 +10,9 @@
 //   IG_VERIFY_TOKEN    any word you choose; type the same word into the Meta webhook settings
 //   IG_BOT_ON          "off" = the bot stops answering Instagram (staff handle everything)
 //   QR_IMAGE_URL       link to the club's real InstaPay QR picture (optional; without it staff send the QR)
+// ManyChat route (Instagram via ManyChat, no Meta App Review needed):
+//   MANYCHAT_API_KEY   ManyChat > Settings > API > Generate API key
+//   MANYCHAT_SECRET    any long random word; ManyChat sends it in the "x-hiso-secret" header of its External Request
 //   DATA_DIR           folder to save bookings in (point it at a Render Disk so they survive deploys)
 const http = require("http");
 const crypto = require("crypto");
@@ -32,6 +35,9 @@ const IG_BOT_ON = (process.env.IG_BOT_ON || "on").toLowerCase() !== "off";
 const QR_URL = (process.env.QR_IMAGE_URL || "").trim();
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
 const DATA_FILE = path.join(DATA_DIR, "state.json");
+const MC_KEY = (process.env.MANYCHAT_API_KEY || "").trim();
+const MC_SECRET = (process.env.MANYCHAT_SECRET || "").trim();
+const LIVE = IG_LIVE || !!MC_KEY;
 const GRAPH = process.env.IG_GRAPH_URL || "https://graph.facebook.com/v26.0"; // Unified Login (system-user token) uses graph.facebook.com
 const IG_ID = (process.env.IG_ACCOUNT_ID || "17841421414848332").trim(); // @highsocietycebu
 
@@ -60,7 +66,7 @@ function fresh() {
   const sat = nextDow(6), fri = nextDow(5);
   return {
     seq: 1000, hseq: 100, chatSeq: 0, chats: {},
-    book: IG_LIVE ? [] : [
+    book: (process.env.IG_ACCESS_TOKEN || process.env.MANYCHAT_API_KEY) ? [] : [
       { id: "HS-0991", date: iso(sat), time: "10:30PM", table: "C", key: "Al Capone VVIP", pax: 14, name: "Mark R.", contact: "0917 xxx xxxx", gl: "", req: "", status: "Confirmed", by: "Joy", demo: 1 },
       { id: "HS-0992", date: iso(sat), time: "11:00PM", table: "A", key: "Pablo Escobar VIP", pax: 9, name: "Kaye L.", contact: "0998 xxx xxxx", gl: "DJ Kokas", req: "", status: "Deposit sent", by: "", demo: 1 },
       { id: "HS-0993", date: iso(sat), time: "10:00PM", table: "10+11", key: "Square pair", pax: 6, name: "Jho M.", contact: "0927 xxx xxxx", gl: "", req: "", status: "Pending", by: "", demo: 1 },
@@ -138,13 +144,13 @@ function createBooking(chat, a) {
 function sendQR(chat, { booking_id }) {
   const b = S.book.find(x => x.id === booking_id); if (!b) return { error: "Unknown booking_id." };
   const amt = rate(fromIso(b.date), b.key) * K.DEPOSIT;
-  if (chat.ig && !QR_URL) {
+  if ((chat.ig || chat.mc) && !QR_URL) {
     logHandover(chat, { reason: "Send deposit QR", booking_id: b.id, summary: `Please send the InstaPay QR for ${b.id}: deposit ${peso(amt)} (${K.LABEL[b.key]} ${b.table}, ${nice(fromIso(b.date))}, ${b.pax} pax, ${b.name}).` });
     return { sent: false, deposit: amt, booking_id, tell_guest: "The team will send the deposit QR here in this chat. The guest pays by scanning it, then sends the screenshot here." };
   }
   b.status = "Deposit sent";
   push(chat, { k: "qr", amt, id: b.id });
-  if (chat.ig) igSend(chat.igsid, { attachment: { type: "image", payload: { url: QR_URL } } });
+  if (chat.ig || chat.mc) chatSendImage(chat, QR_URL);
   return { sent: true, deposit: amt, booking_id };
 }
 function logHandover(chat, { reason, summary, booking_id }) {
@@ -247,7 +253,7 @@ function confirmBooking(id) {
   if (chat) {
     chat.bot = false;
     const ctext = `Confirmed ✅\n${b.name}, you're booked for ${nice(fromIso(b.date))}: ${K.LABEL[b.key]} (${b.table}), ${b.pax} pax${b.time ? `, arriving ${b.time}` : ""}.\nWe hold your table for 15 minutes after that. Kita-kits! 🥂`;
-    if (chat.ig) igSendText(chat, ctext);
+    chatSendText(chat, ctext);
     push(chat, { k: "staff", t: `Confirmed ✅\n${b.name}, you're booked for ${nice(fromIso(b.date))}: ${K.LABEL[b.key]} (${b.table}), ${b.pax} pax${b.time ? `, arriving ${b.time}` : ""}.\nWe hold your table for 15 minutes after that. Kita-kits! 🥂` });
     push(chat, { k: "note", t: "Staff confirmed the booking. The bot stays silent here from now on." });
   }
@@ -257,7 +263,7 @@ function staffReply(hid, text) {
   const h = S.hand.find(x => x.id === hid); if (!h) return "Handover not found";
   h.reply = text; h.status = "In progress";
   const chat = S.chats[h.chat];
-  if (chat) { chat.bot = false; if (chat.ig) igSendText(chat, text); push(chat, { k: "staff", t: text }); push(chat, { k: "note", t: "Staff has taken over this chat. The bot stays silent here from now on." }); }
+  if (chat) { chat.bot = false; chatSendText(chat, text); push(chat, { k: "staff", t: text }); push(chat, { k: "note", t: "Staff has taken over this chat. The bot stays silent here from now on." }); }
   return "";
 }
 
@@ -280,6 +286,62 @@ function splitText(t) { // Instagram allows max 1000 bytes per message
   for (const line of t.split(/(?<=\n)/)) { if (Buffer.byteLength(cur + line) > 950 && cur) { out.push(cur); cur = ""; } cur += line; }
   if (cur) out.push(cur);
   return out.flatMap(x => Buffer.byteLength(x) > 1000 ? x.match(/[\s\S]{1,300}/g) : [x]);
+}
+async function chatSendText(chat, text) { if (chat.mc) return mcSendText(chat, text); if (chat.ig) return igSendText(chat, text); }
+async function chatSendImage(chat, url) {
+  if (chat.mc) return mcSend(chat, [{ type: "image", url }]);
+  if (chat.ig) return igSend(chat.igsid, { attachment: { type: "image", payload: { url } } });
+}
+/* ----- ManyChat ----- */
+async function mcSend(chat, messages) {
+  if (!MC_KEY) return;
+  try {
+    const r = await fetch((process.env.MANYCHAT_URL || "https://api.manychat.com") + "/fb/sending/sendContent", { method: "POST",
+      headers: { "content-type": "application/json", Authorization: "Bearer " + MC_KEY },
+      body: JSON.stringify({ subscriber_id: Number(chat.mcid) || chat.mcid, data: { version: "v2", content: { type: "instagram", messages } } }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j.status === "error") console.error("ManyChat send failed:", r.status, JSON.stringify(j).slice(0, 300)); else console.log("ManyChat reply sent to " + chat.mcid);
+  } catch (e) { console.error("ManyChat send error:", e.message); }
+}
+async function mcSendText(chat, text) { for (const part of splitText(text)) await mcSend(chat, [{ type: "text", text: part }]); }
+function mcChat(sub, name, username) {
+  const id = "mc_" + String(sub).replace(/[^0-9a-zA-Z]/g, "");
+  const c = getChat(id); c.mc = true; c.mcid = String(sub);
+  if (!c.named) { c.name = username ? "@" + String(username).replace(/^@/, "").slice(0, 30) : (name ? String(name).slice(0, 30) : "IG guest …" + String(sub).slice(-4)); c.named = true; }
+  return c;
+}
+async function runQueue(c, send) {
+  if (c.busy) return;
+  c.busy = true;
+  try {
+    while (c.queue.length && c.bot) {
+      const text = c.queue.join("\n"); c.queue = [];
+      const before = c.msgs.length;
+      await botTurn(c, text);
+      const fresh = c.msgs.slice(before), bots = fresh.filter(x => x.k === "bot");
+      for (const msg of bots) await send(c, msg.t);
+      if (!bots.length && c.bot) {
+        await send(c, "Sorry, give us a moment. The team will reply here " + respLine() + ". 🙏");
+        logHandover(c, { reason: "Question not approved yet", summary: "The bot could not answer (" + ((fresh.find(x => x.k === "note") || {}).t || "error") + "). Last message: " + text.slice(0, 200) });
+        c.bot = false;
+      }
+    }
+  } finally { c.busy = false; save(); }
+}
+async function mcHandle(b) {
+  const sub = String(b.subscriber_id || "").trim();
+  if (!/^\d{3,30}$/.test(sub)) { console.error("ManyChat: missing subscriber_id", JSON.stringify(b).slice(0, 200)); return; }
+  const c = mcChat(sub, b.name, b.username);
+  const text = String(b.text || "").trim().slice(0, 1000);
+  const att = String(b.attachment || "").trim();
+  console.log(`ManyChat message from ${sub}: ${text.slice(0, 80) || (att ? "[attachment]" : "[empty]")}`);
+  let forBot;
+  if (text) { push(c, { k: "g", t: text }); forBot = text; }
+  else if (att) { push(c, { k: "photo", t: "" }); forBot = "[The guest sent a photo. If they have a booking waiting for its deposit, treat it as their payment screenshot.]"; }
+  else { push(c, { k: "g", t: "[sent something without text]" }); forBot = "[The guest sent a sticker, voice note or other non-text message that you cannot see. Reply kindly and ask what they need.]"; }
+  if (!IG_BOT_ON || !c.bot) return;
+  c.queue = (c.queue || []).concat(forBot);
+  runQueue(c, chatSendText);
 }
 async function igSendText(chat, text) { for (const part of splitText(text)) { rememberOut(part.trim()); await igSend(chat.igsid, { text: part }); } }
 function igChat(igsid) {
@@ -309,22 +371,7 @@ async function igHandle(ev) {
   push(c, shown);
   if (!IG_BOT_ON || !c.bot) return;
   c.queue = (c.queue || []).concat(forBot);
-  if (c.busy) return;
-  c.busy = true;
-  try {
-    while (c.queue.length && c.bot) {
-      const text = c.queue.join("\n"); c.queue = [];
-      const before = c.msgs.length;
-      await botTurn(c, text);
-      const fresh = c.msgs.slice(before), bots = fresh.filter(x => x.k === "bot");
-      for (const msg of bots) await igSendText(c, msg.t);
-      if (!bots.length && c.bot) { // the AI failed: tell the guest and pass to staff instead of going silent
-        await igSendText(c, "Sorry, give us a moment. The team will reply here " + respLine() + ". 🙏");
-        logHandover(c, { reason: "Question not approved yet", summary: "The bot could not answer (" + ((fresh.find(x => x.k === "note") || {}).t || "error") + "). Last message: " + text.slice(0, 200) });
-        c.bot = false;
-      }
-    }
-  } finally { c.busy = false; save(); }
+  runQueue(c, igSendText);
 }
 function sigOk(raw, header) {
   if (!IG_SECRETS.length) return true;
@@ -381,8 +428,15 @@ http.createServer(async (req, res) => {
       });
       return;
     }
+    if (p === "/manychat" && req.method === "POST") {
+      if (!MC_SECRET || req.headers["x-hiso-secret"] !== MC_SECRET) { console.error("ManyChat request rejected (wrong or missing x-hiso-secret)"); return send(res, 403, { error: "Forbidden" }); }
+      const b = await body(req);
+      send(res, 200, { version: "v2", content: { type: "instagram", messages: [] } }); // answer ManyChat at once; the real reply follows via the API
+      mcHandle(b).catch(e => console.error("ManyChat handle error:", e));
+      return;
+    }
     if (p.startsWith("/api/")) {
-      if (p === "/api/config") return send(res, 200, { live: IG_LIVE, pin: !!PIN, model: MODEL, prices: K.PRICES, label: K.LABEL, short: K.SHORT, tables: K.TABLES, kb: K.KB, changes: K.CHANGES, extraFee: K.EXTRA_FEE, deposit: K.DEPOSIT });
+      if (p === "/api/config") return send(res, 200, { live: LIVE, pin: !!PIN, model: MODEL, prices: K.PRICES, label: K.LABEL, short: K.SHORT, tables: K.TABLES, kb: K.KB, changes: K.CHANGES, extraFee: K.EXTRA_FEE, deposit: K.DEPOSIT });
       if (PIN && req.headers["x-demo-pin"] !== PIN) return send(res, 401, { error: "PIN needed" });
       if (req.method === "GET" && p === "/api/state") return send(res, 200, publicState(url.searchParams.get("chat")));
       if (req.method !== "POST") return send(res, 405, { error: "POST only" });
@@ -405,7 +459,7 @@ http.createServer(async (req, res) => {
       if (p === "/api/staff/cancel") { const x = S.book.find(y => y.id === b.id); if (x) x.status = "Cancelled"; return send(res, 200, publicState(b.chatId)); }
       if (p === "/api/staff/reply") { const e = staffReply(b.hid, String(b.text || "").trim().slice(0, 500)); return send(res, e ? 400 : 200, e ? { error: e } : publicState(b.chatId)); }
       if (p === "/api/staff/done") { const h = S.hand.find(x => x.id === b.hid); if (h) h.status = "Done"; return send(res, 200, publicState(b.chatId)); }
-      if (p === "/api/reset") { if (IG_LIVE) return send(res, 403, { error: "Reset is off while the Instagram bot is live" }); S = fresh(); return send(res, 200, publicState("")); }
+      if (p === "/api/reset") { if (LIVE) return send(res, 403, { error: "Reset is off while the Instagram bot is live" }); S = fresh(); return send(res, 200, publicState("")); }
       return send(res, 404, { error: "Not found" });
     }
     const file = p === "/" ? "index.html" : p === "/privacy" ? "privacy.html" : p.slice(1);
@@ -415,6 +469,6 @@ http.createServer(async (req, res) => {
     fs.createReadStream(fp).pipe(res);
   } catch (e) { console.error(e); send(res, 500, { error: "Server error" }); }
 }).listen(PORT, () => {
-  console.log(`High Society DM Bot running on port ${PORT}${API_KEY ? "" : " (WARNING: no ANTHROPIC_API_KEY)"} - Instagram ${IG_LIVE ? (IG_BOT_ON ? "LIVE" : "connected, bot OFF") : "not connected"}${IG_LIVE && !IG_SECRETS.length ? " (WARNING: no IG_APP_SECRET)" : ""}`);
+  console.log(`High Society DM Bot running on port ${PORT}${API_KEY ? "" : " (WARNING: no ANTHROPIC_API_KEY)"} - Instagram ${IG_LIVE ? (IG_BOT_ON ? "LIVE" : "connected, bot OFF") : "not connected"} - ManyChat ${MC_KEY ? (MC_SECRET ? "LIVE" : "key set but MANYCHAT_SECRET missing") : "not connected"}${IG_LIVE && !IG_SECRETS.length ? " (WARNING: no IG_APP_SECRET)" : ""}`);
   if (IG_TOKEN) setTimeout(igSubscribe, 5000);
 });
