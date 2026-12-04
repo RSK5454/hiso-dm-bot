@@ -272,7 +272,7 @@ async function igSend(igsid, message) {
     const r = await fetch(`${GRAPH}/${IG_ID}/messages`, { method: "POST", headers: { "content-type": "application/json", Authorization: "Bearer " + IG_TOKEN },
       body: JSON.stringify({ recipient: { id: igsid }, message }) });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) console.error("IG send failed:", r.status, JSON.stringify(j).slice(0, 300)); else if (j.message_id) rememberOut(j.message_id);
+    if (!r.ok) console.error("IG send failed:", r.status, JSON.stringify(j).slice(0, 300)); else { console.log("IG reply sent to " + igsid); if (j.message_id) rememberOut(j.message_id); }
   } catch (e) { console.error("IG send error:", e.message); }
 }
 function splitText(t) { // Instagram allows max 1000 bytes per message
@@ -291,6 +291,7 @@ function igChat(igsid) {
 const seenMids = new Set();
 async function igHandle(ev) {
   const m = ev.message; if (!m || !ev.sender || !ev.recipient) return;
+  console.log(`IG ${m.is_echo ? "echo" : "message"} from ${ev.sender.id}: ${(m.text || (m.attachments ? "[attachment]" : "")).slice(0, 80)}`);
   if (m.mid) { if (seenMids.has(m.mid)) return; seenMids.add(m.mid); if (seenMids.size > 2000) seenMids.clear(); }
   if (m.is_echo) { // something the club account sent: the bot, or staff typing in the Instagram inbox
     if (isOurs(m.mid, (m.text || "").trim(), !!(m.attachments && m.attachments.length))) return;
@@ -371,7 +372,12 @@ http.createServer(async (req, res) => {
         if (!sigOk(raw, req.headers["x-hub-signature-256"])) { console.error("Webhook signature mismatch"); res.writeHead(403); return res.end(); }
         res.writeHead(200); res.end("EVENT_RECEIVED");
         let body; try { body = JSON.parse(raw.toString("utf8")); } catch { return; }
-        for (const entry of body.entry || []) for (const ev of entry.messaging || []) igHandle(ev).catch(e => console.error("IG handle error:", e));
+        let n = 0;
+        for (const entry of body.entry || []) {
+          const evs = (entry.messaging || []).concat((entry.changes || []).filter(c => c && c.field === "messages" && c.value).map(c => c.value));
+          for (const ev of evs) { n++; igHandle(ev).catch(e => console.error("IG handle error:", e)); }
+        }
+        console.log(`Webhook received: object=${body.object} events=${n}` + (n ? "" : " raw=" + raw.toString("utf8").slice(0, 300)));
       });
       return;
     }
