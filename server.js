@@ -4,7 +4,15 @@
 //   DEMO_PIN           (optional)  a code people must type to use the demo
 //   DAILY_LIMIT        (optional)  max AI replies per day, default 400
 //   MODEL              (optional)  default claude-sonnet-5-5
+// Instagram (live DMs) - set all of these to switch the real Instagram bot on:
+//   IG_ACCESS_TOKEN    Instagram User access token for @highsocietycebu (from the Meta app)
+//   IG_APP_SECRET      the Instagram app secret (checks that webhooks really come from Meta)
+//   IG_VERIFY_TOKEN    any word you choose; type the same word into the Meta webhook settings
+//   IG_BOT_ON          "off" = the bot stops answering Instagram (staff handle everything)
+//   QR_IMAGE_URL       link to the club's real InstaPay QR picture (optional; without it staff send the QR)
+//   DATA_DIR           folder to save bookings in (point it at a Render Disk so they survive deploys)
 const http = require("http");
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const K = require("./knowledge");
@@ -16,6 +24,15 @@ const PIN = (process.env.DEMO_PIN || "").trim();
 const DAILY_LIMIT = Number(process.env.DAILY_LIMIT) || 400;
 const PORT = process.env.PORT || 3000;
 const MAX_TURNS_PER_CHAT = 40;
+const IG_TOKEN = (process.env.IG_ACCESS_TOKEN || "").trim();
+const IG_SECRET = (process.env.IG_APP_SECRET || "").trim();
+const IG_VERIFY = (process.env.IG_VERIFY_TOKEN || "").trim();
+const IG_LIVE = !!IG_TOKEN;
+const IG_BOT_ON = (process.env.IG_BOT_ON || "on").toLowerCase() !== "off";
+const QR_URL = (process.env.QR_IMAGE_URL || "").trim();
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
+const DATA_FILE = path.join(DATA_DIR, "state.json");
+const GRAPH = process.env.IG_GRAPH_URL || "https://graph.instagram.com/v25.0";
 
 /* ---------- dates in Cebu time ---------- */
 const DN = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], MN = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -42,7 +59,7 @@ function fresh() {
   const sat = nextDow(6), fri = nextDow(5);
   return {
     seq: 1000, hseq: 100, chatSeq: 0, chats: {},
-    book: [
+    book: IG_LIVE ? [] : [
       { id: "HS-0991", date: iso(sat), time: "10:30PM", table: "C", key: "Al Capone VVIP", pax: 14, name: "Mark R.", contact: "0917 xxx xxxx", gl: "", req: "", status: "Confirmed", by: "Joy", demo: 1 },
       { id: "HS-0992", date: iso(sat), time: "11:00PM", table: "A", key: "Pablo Escobar VIP", pax: 9, name: "Kaye L.", contact: "0998 xxx xxxx", gl: "DJ Kokas", req: "", status: "Deposit sent", by: "", demo: 1 },
       { id: "HS-0993", date: iso(sat), time: "10:00PM", table: "10+11", key: "Square pair", pax: 6, name: "Jho M.", contact: "0927 xxx xxxx", gl: "", req: "", status: "Pending", by: "", demo: 1 },
@@ -52,6 +69,25 @@ function fresh() {
   };
 }
 S = fresh();
+/* ---------- saving (so real bookings survive restarts) ---------- */
+function load() {
+  try { const j = JSON.parse(fs.readFileSync(DATA_FILE, "utf8")); if (j && j.book) { S = Object.assign(fresh(), j); for (const c of Object.values(S.chats)) c.busy = false; console.log("Loaded saved state:", S.book.length, "bookings"); } }
+  catch (e) { if (e.code !== "ENOENT") console.error("Could not load state:", e.message); }
+}
+function prune() { // privacy policy: delete booking details 2 weeks after the booking date
+  const cut = iso(addD(cebuNow().today, -14));
+  S.book = S.book.filter(b => b.demo || b.date >= cut);
+  const old = Date.now() - 14 * 864e5;
+  for (const [id, c] of Object.entries(S.chats)) if (c.at < old) delete S.chats[id];
+  S.hand = S.hand.filter(h => S.chats[h.chat]);
+}
+function save() {
+  try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(DATA_FILE + ".tmp", JSON.stringify(S)); fs.renameSync(DATA_FILE + ".tmp", DATA_FILE); }
+  catch (e) { console.error("Could not save state:", e.message); }
+}
+load(); prune();
+setInterval(() => { prune(); save(); }, 10000);
+process.on("SIGTERM", () => { save(); process.exit(0); });
 const taken = (date, id) => S.book.some(b => b.date === date && b.table === id && ACTIVE.includes(b.status));
 function getChat(id) {
   id = String(id || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 40);
@@ -99,8 +135,15 @@ function createBooking(chat, a) {
 }
 function sendQR(chat, { booking_id }) {
   const b = S.book.find(x => x.id === booking_id); if (!b) return { error: "Unknown booking_id." };
-  const amt = rate(fromIso(b.date), b.key) * K.DEPOSIT; b.status = "Deposit sent";
-  push(chat, { k: "qr", amt, id: b.id }); return { sent: true, deposit: amt, booking_id };
+  const amt = rate(fromIso(b.date), b.key) * K.DEPOSIT;
+  if (chat.ig && !QR_URL) {
+    logHandover(chat, { reason: "Send deposit QR", booking_id: b.id, summary: `Please send the InstaPay QR for ${b.id}: deposit ${peso(amt)} (${K.LABEL[b.key]} ${b.table}, ${nice(fromIso(b.date))}, ${b.pax} pax, ${b.name}).` });
+    return { sent: false, deposit: amt, booking_id, tell_guest: "The team will send the deposit QR here in this chat. The guest pays by scanning it, then sends the screenshot here." };
+  }
+  b.status = "Deposit sent";
+  push(chat, { k: "qr", amt, id: b.id });
+  if (chat.ig) igSend(chat.igsid, { attachment: { type: "image", payload: { url: QR_URL } } });
+  return { sent: true, deposit: amt, booking_id };
 }
 function logHandover(chat, { reason, summary, booking_id }) {
   const h = { id: "H-" + (++S.hseq), at: clock(), reason: String(reason || "Other").slice(0, 60), summary: String(summary || "").slice(0, 600),
@@ -131,15 +174,15 @@ const TOOL_DEFS = TOOLS.map(({ name, description, input_schema }) => ({ name, de
 const SYSTEM_BASE = `You are the High Society Club Cebu Instagram DM assistant. Follow these notes exactly. If something is not in the notes, do not guess: hand over.\n\n${K.KB}\n\nOUTPUT: write only the message text the guest will see. To send two separate messages, put a line with only --- between them.`;
 function nowBlock(chat) {
   const { today, year } = cebuNow();
-  const days = []; for (let i = 0; i < 14; i++) { const d = addD(today, i); days.push(`${nice(d)} = ${iso(d)}${isOpen(d) ? "" : " (closed)"}${i === 0 ? " (today)" : ""}`); }
+  const days = []; for (let i = 0; i < 60; i++) { const d = addD(today, i); days.push(`${nice(d)} = ${iso(d)}${isOpen(d) ? "" : " (closed)"}${i === 0 ? " (today)" : ""}`); }
   const mine = S.book.filter(b => b.chat === chat.id);
-  return `NOW\nCurrent time in Cebu: ${clock()}, ${nice(today)} ${year}. Response time line to use: "${respLine()}".\nNext 14 days: ${days.join("; ")}.\nThis guest's bookings: ${mine.length ? mine.map(b => `${b.id} ${b.date} ${K.LABEL[b.key]} ${b.pax} pax, ${b.status}`).join("; ") : "none"}.`;
+  return `NOW\nCurrent time in Cebu: ${clock()}, ${nice(today)} ${year}. Response time line to use: "${respLine()}".\nNext 60 days: ${days.join("; ")}.\nThis guest's bookings: ${mine.length ? mine.map(b => `${b.id} ${b.date} ${K.LABEL[b.key]} ${b.pax} pax, ${b.status}`).join("; ") : "none"}.`;
 }
 async function callClaude(chat) {
   const res = await fetch(API_URL, {
     method: "POST",
     headers: { "content-type": "application/json", "x-api-key": API_KEY, "anthropic-version": "2023-06-01" },
-    body: JSON.stringify({ model: MODEL, max_tokens: 800, tools: TOOL_DEFS, messages: chat.api,
+    body: JSON.stringify({ model: MODEL, max_tokens: 1500, tools: TOOL_DEFS, messages: chat.api,
       system: [{ type: "text", text: SYSTEM_BASE, cache_control: { type: "ephemeral" } }, { type: "text", text: nowBlock(chat) }] }),
   });
   const data = await res.json().catch(() => ({}));
@@ -169,7 +212,8 @@ async function botTurn(chat, userText) {
       chat.api.push({ role: "user", content: results });
     }
     const text = (out.content || []).filter(c => c.type === "text").map(c => c.text).join("\n").trim();
-    if (out.stop_reason === "tool_use") {
+    const lastBlocks = out.content || [];
+    if (out.stop_reason === "tool_use" || lastBlocks.some(c => c.type === "tool_use")) {
       // too many tool steps: drop this turn from the AI's history so the chat can continue cleanly
       chat.api.length = mark;
       push(chat, { k: "note", t: "The bot got stuck on that one. Try rephrasing." });
@@ -180,7 +224,14 @@ async function botTurn(chat, userText) {
   } catch (e) {
     chat.api.length = mark; chat.turns--;
     console.error("Claude error:", e.status || "", e.message);
-    push(chat, { k: "note", t: e.status === 429 ? "The AI is busy. Wait a few seconds and try again." : !API_KEY ? "The server has no ANTHROPIC_API_KEY set." : "The bot couldn't reply just now. Try again." });
+    const m = String(e.message || "");
+    if (/tool_use|tool_result/i.test(m)) chat.api = []; // broken history: start this chat's AI memory fresh
+    const why = !API_KEY ? "The server has no ANTHROPIC_API_KEY set."
+      : e.status === 429 || e.status === 529 ? "The AI is busy. Wait a few seconds and try again."
+      : e.status === 401 || e.status === 403 ? "The API key was rejected (" + m.slice(0, 120) + ")."
+      : /credit|balance|billing/i.test(m) ? "The API account is out of credit (" + m.slice(0, 120) + ")."
+      : "The bot couldn't reply just now (" + (e.status || "") + " " + m.slice(0, 120) + "). Try again.";
+    push(chat, { k: "note", t: why });
   }
 }
 
@@ -193,6 +244,8 @@ function confirmBooking(id) {
   const chat = S.chats[b.chat];
   if (chat) {
     chat.bot = false;
+    const ctext = `Confirmed ✅\n${b.name}, you're booked for ${nice(fromIso(b.date))}: ${K.LABEL[b.key]} (${b.table}), ${b.pax} pax${b.time ? `, arriving ${b.time}` : ""}.\nWe hold your table for 15 minutes after that. Kita-kits! 🥂`;
+    if (chat.ig) igSendText(chat, ctext);
     push(chat, { k: "staff", t: `Confirmed ✅\n${b.name}, you're booked for ${nice(fromIso(b.date))}: ${K.LABEL[b.key]} (${b.table}), ${b.pax} pax${b.time ? `, arriving ${b.time}` : ""}.\nWe hold your table for 15 minutes after that. Kita-kits! 🥂` });
     push(chat, { k: "note", t: "Staff confirmed the booking. The bot stays silent here from now on." });
   }
@@ -202,8 +255,79 @@ function staffReply(hid, text) {
   const h = S.hand.find(x => x.id === hid); if (!h) return "Handover not found";
   h.reply = text; h.status = "In progress";
   const chat = S.chats[h.chat];
-  if (chat) { chat.bot = false; push(chat, { k: "staff", t: text }); push(chat, { k: "note", t: "Staff has taken over this chat. The bot stays silent here from now on." }); }
+  if (chat) { chat.bot = false; if (chat.ig) igSendText(chat, text); push(chat, { k: "staff", t: text }); push(chat, { k: "note", t: "Staff has taken over this chat. The bot stays silent here from now on." }); }
   return "";
+}
+
+/* ---------- Instagram ---------- */
+const recentOut = []; // texts/ids the bot itself sent, so their echoes are not mistaken for staff replies
+function rememberOut(x) { recentOut.push({ x, t: Date.now() }); while (recentOut.length > 200) recentOut.shift(); }
+function isOurs(mid, text, hasAtt) { const now = Date.now(); return recentOut.some(o => now - o.t < 120000 && (o.x === mid || (text && o.x === text) || (hasAtt && !text && o.x === "#ATTACHMENT" && now - o.t < 30000))); }
+async function igSend(igsid, message) {
+  if (!IG_TOKEN) return;
+  if (message.attachment) rememberOut("#ATTACHMENT");
+  try {
+    const r = await fetch(`${GRAPH}/me/messages`, { method: "POST", headers: { "content-type": "application/json", Authorization: "Bearer " + IG_TOKEN },
+      body: JSON.stringify({ recipient: { id: igsid }, message }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) console.error("IG send failed:", r.status, JSON.stringify(j).slice(0, 300)); else if (j.message_id) rememberOut(j.message_id);
+  } catch (e) { console.error("IG send error:", e.message); }
+}
+function splitText(t) { // Instagram allows max 1000 bytes per message
+  const out = []; let cur = "";
+  for (const line of t.split(/(?<=\n)/)) { if (Buffer.byteLength(cur + line) > 950 && cur) { out.push(cur); cur = ""; } cur += line; }
+  if (cur) out.push(cur);
+  return out.flatMap(x => Buffer.byteLength(x) > 1000 ? x.match(/[\s\S]{1,300}/g) : [x]);
+}
+async function igSendText(chat, text) { for (const part of splitText(text)) { rememberOut(part.trim()); await igSend(chat.igsid, { text: part }); } }
+function igChat(igsid) {
+  const id = "ig_" + igsid.replace(/[^0-9a-zA-Z]/g, "");
+  const c = getChat(id); c.ig = true; c.igsid = igsid;
+  if (!c.named) { c.name = "IG guest …" + igsid.slice(-4); c.named = true; }
+  return c;
+}
+const seenMids = new Set();
+async function igHandle(ev) {
+  const m = ev.message; if (!m || !ev.sender || !ev.recipient) return;
+  if (m.mid) { if (seenMids.has(m.mid)) return; seenMids.add(m.mid); if (seenMids.size > 2000) seenMids.clear(); }
+  if (m.is_echo) { // something the club account sent: the bot, or staff typing in the Instagram inbox
+    if (isOurs(m.mid, (m.text || "").trim(), !!(m.attachments && m.attachments.length))) return;
+    const c = igChat(ev.recipient.id);
+    if (c.bot) { c.bot = false; push(c, { k: "note", t: "Staff replied in the Instagram inbox. The bot stays silent in this chat from now on." }); }
+    push(c, { k: "staff", t: m.text || "[staff sent an attachment]" });
+    return;
+  }
+  const c = igChat(ev.sender.id);
+  const att = (m.attachments || [])[0];
+  let shown, forBot;
+  if (m.text) { shown = { k: "g", t: m.text.slice(0, 1000) }; forBot = m.text.slice(0, 1000); }
+  else if (att && att.type === "image") { shown = { k: "photo", t: "" }; forBot = "[The guest sent a photo. If they have a booking waiting for its deposit, treat it as their payment screenshot.]"; }
+  else { const ty = att ? att.type : "message"; shown = { k: "g", t: `[sent ${ty}]` }; forBot = `[The guest sent a ${ty} that you cannot see. Reply kindly and ask what they need, or hand over if it looks like a complaint.]`; }
+  push(c, shown);
+  if (!IG_BOT_ON || !c.bot) return;
+  c.queue = (c.queue || []).concat(forBot);
+  if (c.busy) return;
+  c.busy = true;
+  try {
+    while (c.queue.length && c.bot) {
+      const text = c.queue.join("\n"); c.queue = [];
+      const before = c.msgs.length;
+      await botTurn(c, text);
+      const fresh = c.msgs.slice(before), bots = fresh.filter(x => x.k === "bot");
+      for (const msg of bots) await igSendText(c, msg.t);
+      if (!bots.length && c.bot) { // the AI failed: tell the guest and pass to staff instead of going silent
+        await igSendText(c, "Sorry, give us a moment. The team will reply here " + respLine() + ". 🙏");
+        logHandover(c, { reason: "Question not approved yet", summary: "The bot could not answer (" + ((fresh.find(x => x.k === "note") || {}).t || "error") + "). Last message: " + text.slice(0, 200) });
+        c.bot = false;
+      }
+    }
+  } finally { c.busy = false; save(); }
+}
+function sigOk(raw, header) {
+  if (!IG_SECRET) return true;
+  const want = "sha256=" + crypto.createHmac("sha256", IG_SECRET).update(raw).digest("hex");
+  const a = Buffer.from(String(header || "")), b = Buffer.from(want);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 /* ---------- web server ---------- */
@@ -224,8 +348,25 @@ http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const p = url.pathname;
   try {
+    if (p === "/webhook" && req.method === "GET") {
+      const q = url.searchParams;
+      if (q.get("hub.mode") === "subscribe" && IG_VERIFY && q.get("hub.verify_token") === IG_VERIFY) { res.writeHead(200, { "content-type": "text/plain" }); return res.end(q.get("hub.challenge") || ""); }
+      res.writeHead(403); return res.end("Forbidden");
+    }
+    if (p === "/webhook" && req.method === "POST") {
+      const chunks = []; let size = 0;
+      req.on("data", c => { size += c.length; if (size < 1e6) chunks.push(c); });
+      req.on("end", () => {
+        const raw = Buffer.concat(chunks);
+        if (!sigOk(raw, req.headers["x-hub-signature-256"])) { console.error("Webhook signature mismatch"); res.writeHead(403); return res.end(); }
+        res.writeHead(200); res.end("EVENT_RECEIVED");
+        let body; try { body = JSON.parse(raw.toString("utf8")); } catch { return; }
+        for (const entry of body.entry || []) for (const ev of entry.messaging || []) igHandle(ev).catch(e => console.error("IG handle error:", e));
+      });
+      return;
+    }
     if (p.startsWith("/api/")) {
-      if (p === "/api/config") return send(res, 200, { pin: !!PIN, model: MODEL, prices: K.PRICES, label: K.LABEL, short: K.SHORT, tables: K.TABLES, kb: K.KB, changes: K.CHANGES, extraFee: K.EXTRA_FEE, deposit: K.DEPOSIT });
+      if (p === "/api/config") return send(res, 200, { live: IG_LIVE, pin: !!PIN, model: MODEL, prices: K.PRICES, label: K.LABEL, short: K.SHORT, tables: K.TABLES, kb: K.KB, changes: K.CHANGES, extraFee: K.EXTRA_FEE, deposit: K.DEPOSIT });
       if (PIN && req.headers["x-demo-pin"] !== PIN) return send(res, 401, { error: "PIN needed" });
       if (req.method === "GET" && p === "/api/state") return send(res, 200, publicState(url.searchParams.get("chat")));
       if (req.method !== "POST") return send(res, 405, { error: "POST only" });
@@ -248,7 +389,7 @@ http.createServer(async (req, res) => {
       if (p === "/api/staff/cancel") { const x = S.book.find(y => y.id === b.id); if (x) x.status = "Cancelled"; return send(res, 200, publicState(b.chatId)); }
       if (p === "/api/staff/reply") { const e = staffReply(b.hid, String(b.text || "").trim().slice(0, 500)); return send(res, e ? 400 : 200, e ? { error: e } : publicState(b.chatId)); }
       if (p === "/api/staff/done") { const h = S.hand.find(x => x.id === b.hid); if (h) h.status = "Done"; return send(res, 200, publicState(b.chatId)); }
-      if (p === "/api/reset") { S = fresh(); return send(res, 200, publicState("")); }
+      if (p === "/api/reset") { if (IG_LIVE) return send(res, 403, { error: "Reset is off while the Instagram bot is live" }); S = fresh(); return send(res, 200, publicState("")); }
       return send(res, 404, { error: "Not found" });
     }
     const file = p === "/" ? "index.html" : p === "/privacy" ? "privacy.html" : p.slice(1);
@@ -257,4 +398,4 @@ http.createServer(async (req, res) => {
     res.writeHead(200, { "content-type": TYPES[path.extname(fp)] || "application/octet-stream" });
     fs.createReadStream(fp).pipe(res);
   } catch (e) { console.error(e); send(res, 500, { error: "Server error" }); }
-}).listen(PORT, () => console.log(`High Society DM Bot running on port ${PORT}${API_KEY ? "" : " (WARNING: no ANTHROPIC_API_KEY)"}`));
+}).listen(PORT, () => console.log(`High Society DM Bot running on port ${PORT}${API_KEY ? "" : " (WARNING: no ANTHROPIC_API_KEY)"} - Instagram ${IG_LIVE ? (IG_BOT_ON ? "LIVE" : "connected, bot OFF") : "not connected"}${IG_LIVE && !IG_SECRET ? " (WARNING: no IG_APP_SECRET)" : ""}`));
