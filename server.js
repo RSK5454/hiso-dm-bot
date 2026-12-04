@@ -12,7 +12,7 @@
 //   QR_IMAGE_URL       link to the club's real InstaPay QR picture (optional; without it staff send the QR)
 // ManyChat route (Instagram via ManyChat, no Meta App Review needed):
 //   MANYCHAT_API_KEY   ManyChat > Settings > API > Generate API key
-//   MANYCHAT_SECRET    any long random word; ManyChat sends it in the "x-hiso-secret" header of its External Request
+//   MANYCHAT_SECRET    optional extra check (header "x-hiso-secret"); without it each request is checked against ManyChat's own API
 //   DATA_DIR           folder to save bookings in (point it at a Render Disk so they survive deploys)
 const http = require("http");
 const crypto = require("crypto");
@@ -303,6 +303,22 @@ async function mcSend(chat, messages) {
     if (!r.ok || j.status === "error") console.error("ManyChat send failed:", r.status, JSON.stringify(j).slice(0, 300)); else console.log("ManyChat reply sent to " + chat.mcid);
   } catch (e) { console.error("ManyChat send error:", e.message); }
 }
+// Without a shared secret, confirm the request is real: the subscriber must exist in the club's ManyChat
+// account and their last message must match what we were sent.
+async function mcVerify(b) {
+  const sub = String(b.subscriber_id || "").trim();
+  if (!/^\d{3,30}$/.test(sub)) { console.error("ManyChat request rejected: bad subscriber_id"); return false; }
+  try {
+    const r = await fetch((process.env.MANYCHAT_URL || "https://api.manychat.com") + "/fb/subscriber/getInfo?subscriber_id=" + sub, { headers: { Authorization: "Bearer " + MC_KEY } });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j.status !== "success" || !j.data) { console.error("ManyChat request rejected: subscriber not found", r.status); return false; }
+    const last = String(j.data.last_input_text || "").trim(), text = String(b.text || "").trim();
+    if (text && last && last !== text) { console.error("ManyChat request rejected: text does not match the subscriber's last message"); return false; }
+    if (!b.username && j.data.ig_username) b.username = j.data.ig_username;
+    if (!b.name && j.data.name) b.name = j.data.name;
+    return true;
+  } catch (e) { console.error("ManyChat verify error:", e.message); return false; }
+}
 async function mcSendText(chat, text) { for (const part of splitText(text)) await mcSend(chat, [{ type: "text", text: part }]); }
 function mcChat(sub, name, username) {
   const id = "mc_" + String(sub).replace(/[^0-9a-zA-Z]/g, "");
@@ -429,8 +445,10 @@ http.createServer(async (req, res) => {
       return;
     }
     if (p === "/manychat" && req.method === "POST") {
-      if (!MC_SECRET || req.headers["x-hiso-secret"] !== MC_SECRET) { console.error("ManyChat request rejected (wrong or missing x-hiso-secret)"); return send(res, 403, { error: "Forbidden" }); }
+      if (!MC_KEY) return send(res, 503, { error: "ManyChat not set up" });
+      if (MC_SECRET && req.headers["x-hiso-secret"] !== MC_SECRET) { console.error("ManyChat request rejected (wrong x-hiso-secret)"); return send(res, 403, { error: "Forbidden" }); }
       const b = await body(req);
+      if (!MC_SECRET && !(await mcVerify(b))) return send(res, 403, { error: "Forbidden" });
       send(res, 200, { version: "v2", content: { type: "instagram", messages: [] } }); // answer ManyChat at once; the real reply follows via the API
       mcHandle(b).catch(e => console.error("ManyChat handle error:", e));
       return;
@@ -469,6 +487,6 @@ http.createServer(async (req, res) => {
     fs.createReadStream(fp).pipe(res);
   } catch (e) { console.error(e); send(res, 500, { error: "Server error" }); }
 }).listen(PORT, () => {
-  console.log(`High Society DM Bot running on port ${PORT}${API_KEY ? "" : " (WARNING: no ANTHROPIC_API_KEY)"} - Instagram ${IG_LIVE ? (IG_BOT_ON ? "LIVE" : "connected, bot OFF") : "not connected"} - ManyChat ${MC_KEY ? (MC_SECRET ? "LIVE" : "key set but MANYCHAT_SECRET missing") : "not connected"}${IG_LIVE && !IG_SECRETS.length ? " (WARNING: no IG_APP_SECRET)" : ""}`);
+  console.log(`High Society DM Bot running on port ${PORT}${API_KEY ? "" : " (WARNING: no ANTHROPIC_API_KEY)"} - Instagram ${IG_LIVE ? (IG_BOT_ON ? "LIVE" : "connected, bot OFF") : "not connected"} - ManyChat ${MC_KEY ? "LIVE" : "not connected"}${IG_LIVE && !IG_SECRETS.length ? " (WARNING: no IG_APP_SECRET)" : ""}`);
   if (IG_TOKEN) setTimeout(igSubscribe, 5000);
 });
