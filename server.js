@@ -24,9 +24,9 @@ const PIN = (process.env.DEMO_PIN || "").trim();
 const DAILY_LIMIT = Number(process.env.DAILY_LIMIT) || 400;
 const PORT = process.env.PORT || 3000;
 const MAX_TURNS_PER_CHAT = 40;
-const IG_TOKEN = (process.env.IG_ACCESS_TOKEN || "").trim();
-const IG_SECRET = (process.env.IG_APP_SECRET || "").trim();
-const IG_VERIFY = (process.env.IG_VERIFY_TOKEN || "").trim();
+let IG_TOKEN = (process.env.IG_ACCESS_TOKEN || "").trim();
+const IG_SECRETS = (process.env.IG_APP_SECRET || "").split(",").map(x => x.trim()).filter(Boolean); // one or more app secrets, comma separated
+const IG_VERIFY = (process.env.IG_VERIFY_TOKEN || "hiso-webhook-2026").trim(); // public word Meta echoes back when the webhook is set up; not a secret
 const IG_LIVE = !!IG_TOKEN;
 const IG_BOT_ON = (process.env.IG_BOT_ON || "on").toLowerCase() !== "off";
 const QR_URL = (process.env.QR_IMAGE_URL || "").trim();
@@ -86,6 +86,8 @@ function save() {
   catch (e) { console.error("Could not save state:", e.message); }
 }
 load(); prune();
+if (S.igToken && S.igTokenFrom === (process.env.IG_ACCESS_TOKEN || "").trim()) IG_TOKEN = S.igToken; // use the renewed token if Render still has the original
+S.igTokenFrom = (process.env.IG_ACCESS_TOKEN || "").trim();
 setInterval(() => { prune(); save(); }, 10000);
 process.on("SIGTERM", () => { save(); process.exit(0); });
 const taken = (date, id) => S.book.some(b => b.date === date && b.table === id && ACTIVE.includes(b.status));
@@ -324,10 +326,19 @@ async function igHandle(ev) {
   } finally { c.busy = false; save(); }
 }
 function sigOk(raw, header) {
-  if (!IG_SECRET) return true;
-  const want = "sha256=" + crypto.createHmac("sha256", IG_SECRET).update(raw).digest("hex");
-  const a = Buffer.from(String(header || "")), b = Buffer.from(want);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+  if (!IG_SECRETS.length) return true;
+  const a = Buffer.from(String(header || ""));
+  return IG_SECRETS.some(sec => { const b = Buffer.from("sha256=" + crypto.createHmac("sha256", sec).update(raw).digest("hex")); return a.length === b.length && crypto.timingSafeEqual(a, b); });
+}
+// Instagram tokens last 60 days: renew automatically every 5 days and keep the newest one saved
+async function igRefresh() {
+  if (!IG_TOKEN) return;
+  try {
+    const r = await fetch(`https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token&access_token=${encodeURIComponent(IG_TOKEN)}`);
+    const j = await r.json().catch(() => ({}));
+    if (r.ok && j.access_token) { IG_TOKEN = j.access_token; S.igToken = IG_TOKEN; S.igTokenAt = Date.now(); save(); console.log("Instagram token renewed"); }
+    else console.error("Instagram token renew failed:", r.status, JSON.stringify(j).slice(0, 200));
+  } catch (e) { console.error("Instagram token renew error:", e.message); }
 }
 
 /* ---------- web server ---------- */
@@ -398,4 +409,7 @@ http.createServer(async (req, res) => {
     res.writeHead(200, { "content-type": TYPES[path.extname(fp)] || "application/octet-stream" });
     fs.createReadStream(fp).pipe(res);
   } catch (e) { console.error(e); send(res, 500, { error: "Server error" }); }
-}).listen(PORT, () => console.log(`High Society DM Bot running on port ${PORT}${API_KEY ? "" : " (WARNING: no ANTHROPIC_API_KEY)"} - Instagram ${IG_LIVE ? (IG_BOT_ON ? "LIVE" : "connected, bot OFF") : "not connected"}${IG_LIVE && !IG_SECRET ? " (WARNING: no IG_APP_SECRET)" : ""}`));
+}).listen(PORT, () => {
+  console.log(`High Society DM Bot running on port ${PORT}${API_KEY ? "" : " (WARNING: no ANTHROPIC_API_KEY)"} - Instagram ${IG_LIVE ? (IG_BOT_ON ? "LIVE" : "connected, bot OFF") : "not connected"}${IG_LIVE && !IG_SECRETS.length ? " (WARNING: no IG_APP_SECRET)" : ""}`);
+  if (IG_TOKEN) { setTimeout(() => { if (!S.igTokenAt || Date.now() - S.igTokenAt > 5 * 864e5) igRefresh(); }, 20000); setInterval(() => { if (Date.now() - (S.igTokenAt || 0) > 5 * 864e5) igRefresh(); }, 6 * 3600e3); }
+});
