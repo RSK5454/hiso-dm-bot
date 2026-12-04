@@ -5,7 +5,7 @@
 //   DAILY_LIMIT        (optional)  max AI replies per day, default 400
 //   MODEL              (optional)  default claude-sonnet-5-5
 // Instagram (live DMs) - set all of these to switch the real Instagram bot on:
-//   IG_ACCESS_TOKEN    Instagram User access token for @highsocietycebu (from the Meta app)
+//   IG_ACCESS_TOKEN    system-user access token for @highsocietycebu (Meta app > Instagram API > Unified login > Generate token; never expires)
 //   IG_APP_SECRET      the Instagram app secret (checks that webhooks really come from Meta)
 //   IG_VERIFY_TOKEN    any word you choose; type the same word into the Meta webhook settings
 //   IG_BOT_ON          "off" = the bot stops answering Instagram (staff handle everything)
@@ -24,7 +24,7 @@ const PIN = (process.env.DEMO_PIN || "").trim();
 const DAILY_LIMIT = Number(process.env.DAILY_LIMIT) || 400;
 const PORT = process.env.PORT || 3000;
 const MAX_TURNS_PER_CHAT = 40;
-let IG_TOKEN = (process.env.IG_ACCESS_TOKEN || "").trim();
+const IG_TOKEN = (process.env.IG_ACCESS_TOKEN || "").trim();
 const IG_SECRETS = (process.env.IG_APP_SECRET || "").split(",").map(x => x.trim()).filter(Boolean); // one or more app secrets, comma separated
 const IG_VERIFY = (process.env.IG_VERIFY_TOKEN || "hiso-webhook-2026").trim(); // public word Meta echoes back when the webhook is set up; not a secret
 const IG_LIVE = !!IG_TOKEN;
@@ -32,7 +32,8 @@ const IG_BOT_ON = (process.env.IG_BOT_ON || "on").toLowerCase() !== "off";
 const QR_URL = (process.env.QR_IMAGE_URL || "").trim();
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
 const DATA_FILE = path.join(DATA_DIR, "state.json");
-const GRAPH = process.env.IG_GRAPH_URL || "https://graph.instagram.com/v25.0";
+const GRAPH = process.env.IG_GRAPH_URL || "https://graph.facebook.com/v26.0"; // Unified Login (system-user token) uses graph.facebook.com
+const IG_ID = (process.env.IG_ACCOUNT_ID || "17841421414848332").trim(); // @highsocietycebu
 
 /* ---------- dates in Cebu time ---------- */
 const DN = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], MN = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -86,8 +87,7 @@ function save() {
   catch (e) { console.error("Could not save state:", e.message); }
 }
 load(); prune();
-if (S.igToken && S.igTokenFrom === (process.env.IG_ACCESS_TOKEN || "").trim()) IG_TOKEN = S.igToken; // use the renewed token if Render still has the original
-S.igTokenFrom = (process.env.IG_ACCESS_TOKEN || "").trim();
+
 setInterval(() => { prune(); save(); }, 10000);
 process.on("SIGTERM", () => { save(); process.exit(0); });
 const taken = (date, id) => S.book.some(b => b.date === date && b.table === id && ACTIVE.includes(b.status));
@@ -269,7 +269,7 @@ async function igSend(igsid, message) {
   if (!IG_TOKEN) return;
   if (message.attachment) rememberOut("#ATTACHMENT");
   try {
-    const r = await fetch(`${GRAPH}/me/messages`, { method: "POST", headers: { "content-type": "application/json", Authorization: "Bearer " + IG_TOKEN },
+    const r = await fetch(`${GRAPH}/${IG_ID}/messages`, { method: "POST", headers: { "content-type": "application/json", Authorization: "Bearer " + IG_TOKEN },
       body: JSON.stringify({ recipient: { id: igsid }, message }) });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) console.error("IG send failed:", r.status, JSON.stringify(j).slice(0, 300)); else if (j.message_id) rememberOut(j.message_id);
@@ -330,15 +330,14 @@ function sigOk(raw, header) {
   const a = Buffer.from(String(header || ""));
   return IG_SECRETS.some(sec => { const b = Buffer.from("sha256=" + crypto.createHmac("sha256", sec).update(raw).digest("hex")); return a.length === b.length && crypto.timingSafeEqual(a, b); });
 }
-// Instagram tokens last 60 days: renew automatically every 5 days and keep the newest one saved
-async function igRefresh() {
+// Ask Meta to send this account's DMs to our webhook (safe to repeat on every start)
+async function igSubscribe() {
   if (!IG_TOKEN) return;
   try {
-    const r = await fetch(`https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token&access_token=${encodeURIComponent(IG_TOKEN)}`);
+    const r = await fetch(`${GRAPH}/${IG_ID}/subscribed_apps?subscribed_fields=messages`, { method: "POST", headers: { Authorization: "Bearer " + IG_TOKEN } });
     const j = await r.json().catch(() => ({}));
-    if (r.ok && j.access_token) { IG_TOKEN = j.access_token; S.igToken = IG_TOKEN; S.igTokenAt = Date.now(); save(); console.log("Instagram token renewed"); }
-    else console.error("Instagram token renew failed:", r.status, JSON.stringify(j).slice(0, 200));
-  } catch (e) { console.error("Instagram token renew error:", e.message); }
+    console.log(r.ok ? "Instagram webhook subscription OK: " + JSON.stringify(j) : "Instagram webhook subscription failed: " + r.status + " " + JSON.stringify(j).slice(0, 300));
+  } catch (e) { console.error("Instagram subscribe error:", e.message); }
 }
 
 /* ---------- web server ---------- */
@@ -411,5 +410,5 @@ http.createServer(async (req, res) => {
   } catch (e) { console.error(e); send(res, 500, { error: "Server error" }); }
 }).listen(PORT, () => {
   console.log(`High Society DM Bot running on port ${PORT}${API_KEY ? "" : " (WARNING: no ANTHROPIC_API_KEY)"} - Instagram ${IG_LIVE ? (IG_BOT_ON ? "LIVE" : "connected, bot OFF") : "not connected"}${IG_LIVE && !IG_SECRETS.length ? " (WARNING: no IG_APP_SECRET)" : ""}`);
-  if (IG_TOKEN) { setTimeout(() => { if (!S.igTokenAt || Date.now() - S.igTokenAt > 5 * 864e5) igRefresh(); }, 20000); setInterval(() => { if (Date.now() - (S.igTokenAt || 0) > 5 * 864e5) igRefresh(); }, 6 * 3600e3); }
+  if (IG_TOKEN) setTimeout(igSubscribe, 5000);
 });
