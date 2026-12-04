@@ -32,6 +32,10 @@ const IG_SECRETS = (process.env.IG_APP_SECRET || "").split(",").map(x => x.trim(
 const IG_VERIFY = (process.env.IG_VERIFY_TOKEN || "hiso-webhook-2026").trim(); // public word Meta echoes back when the webhook is set up; not a secret
 const IG_LIVE = !!IG_TOKEN;
 const IG_BOT_ON = (process.env.IG_BOT_ON || "on").toLowerCase() !== "off";
+// BOT_ONLY: test mode. The bot only answers these ManyChat usernames / subscriber IDs (comma-separated).
+// Everyone else is ignored and left for staff. Set BOT_ONLY=all to answer every guest.
+const BOT_ONLY = (process.env.BOT_ONLY || "youngceoraoul,866514381").toLowerCase().split(",").map(x => x.trim().replace(/^@/, "")).filter(Boolean);
+const botAllowed = (sub, username) => BOT_ONLY.includes("all") || BOT_ONLY.includes(String(sub)) || (username && BOT_ONLY.includes(String(username).toLowerCase().replace(/^@/, "")));
 const QR_URL = (process.env.QR_IMAGE_URL || "").trim();
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
 const DATA_FILE = path.join(DATA_DIR, "state.json");
@@ -351,6 +355,7 @@ async function runQueue(c, send) {
 async function mcHandle(b) {
   const sub = String(b.subscriber_id || "").trim();
   if (!/^\d{3,30}$/.test(sub)) { console.error("ManyChat: missing subscriber_id", JSON.stringify(b).slice(0, 200)); return; }
+  if (!botAllowed(sub, b.username)) { console.log(`ManyChat message from ${sub} ignored (test mode, BOT_ONLY)`); return; }
   const c = mcChat(sub, b.name, b.username);
   const text = String(b.text || "").trim().slice(0, 1000);
   const att = String(b.attachment || "").trim();
@@ -495,6 +500,6 @@ http.createServer(async (req, res) => {
     fs.createReadStream(fp).pipe(res);
   } catch (e) { console.error(e); send(res, 500, { error: "Server error" }); }
 }).listen(PORT, () => {
-  console.log(`High Society DM Bot running on port ${PORT}${API_KEY ? "" : " (WARNING: no ANTHROPIC_API_KEY)"} - Instagram ${IG_LIVE ? (IG_BOT_ON ? "LIVE" : "connected, bot OFF") : "not connected"} - ManyChat ${MC_KEY ? "LIVE" : "not connected"}${IG_LIVE && !IG_SECRETS.length ? " (WARNING: no IG_APP_SECRET)" : ""}`);
+  console.log(`High Society DM Bot running on port ${PORT}${API_KEY ? "" : " (WARNING: no ANTHROPIC_API_KEY)"} - Instagram ${IG_LIVE ? (IG_BOT_ON ? "LIVE" : "connected, bot OFF") : "not connected"} - ManyChat ${MC_KEY ? "LIVE" : "not connected"}${BOT_ONLY.includes("all") ? "" : " (test mode: only " + BOT_ONLY.join(", ") + ")"}${IG_LIVE && !IG_SECRETS.length ? " (WARNING: no IG_APP_SECRET)" : ""}`);
   if (IG_TOKEN) setTimeout(igSubscribe, 5000);
 });
