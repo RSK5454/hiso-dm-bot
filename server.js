@@ -447,7 +447,11 @@ http.createServer(async (req, res) => {
     if (p === "/manychat" && req.method === "POST") {
       if (!MC_KEY) return send(res, 503, { error: "ManyChat not set up" });
       if (MC_SECRET && req.headers["x-hiso-secret"] !== MC_SECRET) { console.error("ManyChat request rejected (wrong x-hiso-secret)"); return send(res, 403, { error: "Forbidden" }); }
-      const b = await body(req);
+      const raw0 = await body(req);
+      // accept either our own small body or ManyChat's "Full Contact Data"
+      const b = { subscriber_id: raw0.subscriber_id || raw0.id, text: raw0.text != null ? raw0.text : raw0.last_input_text,
+        name: raw0.name || [raw0.first_name, raw0.last_name].filter(Boolean).join(" "), username: raw0.username || raw0.ig_username,
+        attachment: raw0.attachment || raw0.last_input_attachment || "" };
       if (!MC_SECRET && !(await mcVerify(b))) return send(res, 403, { error: "Forbidden" });
       send(res, 200, { version: "v2", content: { type: "instagram", messages: [] } }); // answer ManyChat at once; the real reply follows via the API
       mcHandle(b).catch(e => console.error("ManyChat handle error:", e));
