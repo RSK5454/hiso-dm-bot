@@ -302,6 +302,7 @@ async function start(){
   try{C=await fetch("/api/config").then(r=>r.json())}catch{setMode(false);return}
   $("kb").textContent=C.kb;
   for(const [h,t] of C.changes){const li=el("li");li.append(el("b",h==="Still to come"?"ask":null,h+": "),document.createTextNode(t));$("changes").append(li)}
+  if(C.live){$("resetAll").hidden=true;$("modeTxt").dataset.live="1"}
   if(C.pin&&!pin)return askPin();
   try{await start()}catch(e){if(e.message!=="pin")setMode(false)}
 })();
